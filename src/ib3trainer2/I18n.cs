@@ -35,7 +35,7 @@ namespace Ib3Trainer2 {
 
 static class BuildInfo {
   // ① 显示串：只给人看（「关于」弹窗 AboutForm.cs:42）。**不参与版本比较**，可以是任意形式。
-  public const string Version = "v1.1.10 · 2026-10-10";
+  public const string Version = "v1.1.11 · 2026-10-11";
 
   // ② 机器可比的版本三元组：**发版时必须与 git tag 严格一致**（三处一起改）。
   //    自动更新靠它比对远端 tag —— 见 Updater.TryParseTag / Updater.IsNewer。
@@ -46,7 +46,7 @@ static class BuildInfo {
   //    选「跳过此版本」才能停。
   //    v1.1.1 就漏改过一次（那份 exe 自称 1.1.0，而 tag 是 v1.1.1）。发版前请核对三处：
   //      git tag  ==  Version 串里的版本号  ==  Major.Minor.Patch
-  public const int Major = 1, Minor = 1, Patch = 10;
+  public const int Major = 1, Minor = 1, Patch = 11;
 
   // ③ 随包数据文件的修订号（items.csv / ib3_gems.ini / SwordGame.upk / image\）。
   //    自动更新只换 exe ⇒ 数据文件变了就把这里 +1，并在 Release 说明里写一行 `DATA_REV: <n>`；
@@ -54,6 +54,9 @@ static class BuildInfo {
   //    v1.1.10：随包数据变了 —— ① SwordGame.upk 换成带 `getfixedpotion` exec 位的版本
   //   （魔法剂发放靠它，旧 upk 下该命令不存在）；② **新增 ib3_potions.csv**（魔法剂模板表，90 条）。
   //   所以 DataRev 1 → 2，发布说明里要写 `DATA_REV: 2`。
+  //    v1.1.11：**随包数据一律未变**（本版是纯 exe 改动：宝石·背包加了个 PCT 修改项，
+  //   逻辑全在内存写入侧，不碰 ini / csv / upk）⇒ DataRev **保持 2**，发布说明里
+  //   **不要**写 `DATA_REV:` 行 —— 写了会让老用户被赶到下载页而不是自动更新。
   public const int DataRev = 2;
 
   public static string SemVer { get { return Major + "." + Minor + "." + Patch; } }
@@ -708,6 +711,7 @@ static class I18n {
     d[" 条 · "] = " items · ";
     d["Tier 0-255 / 数值"] = "Tier 0-255 / value";
     d[" / 数值"] = " / value";
+    d[" / PCT"] = " / PCT";
     d["选中一行后即可修改。"] = "Select a row to edit.";
     d["模板 "] = "Template ";
     d["   名索引 0x"] = "   name idx 0x";
@@ -721,6 +725,22 @@ static class I18n {
     d["；写超范围 = 越界读表 → 垃圾值/崩溃，本页已强制夹住。"] = "; out of range = OOB table read -> garbage/crash; clamped here.";
     d["⚠ 该模板的显示值算不出来（"] = "⚠ Value not computable for this template (";
     d["）→ 只能按 Tier 改档位。"] = "); edit Tier only.";
+    // ---- PCT（RandomAddPct）修改项，2026-10-11 ----
+    d["pct 当前 "] = "pct now ";
+    d["，可改到 0 ~ "] = ", editable 0 ~ ";
+    d["（模板 MaxRandomAddPct）—— 把「修改项」选 PCT 即可改"] =
+      " (template MaxRandomAddPct) — set Field to PCT to edit";
+    d["PCT 模式不可用："] = "PCT unavailable: ";
+    d["这颗宝石没有 PCT 定义（"] = "This gem has no PCT definition (";
+    d["）—— 请把「修改项」改成 Tier 或显示数值"] = "); set Field to Tier or Value instead";
+    d["PCT 不能为负（可填 0 ~ "] = "PCT cannot be negative (enter 0 ~ ";
+    d["（模板 "] = " (template ";
+    d[" 的 MaxRandomAddPct）—— 超出无实测支持，已拒绝"] =
+      " MaxRandomAddPct) — over-cap is unverified; refused";
+    d["PCT 本来就是 "] = "PCT is already ";
+    d["，无需改动"] = ", nothing to change";
+    d["PCT 请输入数字（0~1 的小数，如 0.85；也可写成 85%）"] =
+      "PCT must be a number (0~1, e.g. 0.85; or 85%)";
     d["类型：未知（无 RecipeBoostAmount 也无 UpgradeTier）→ 本页拒绝写入，避免写坏。"] =
       "Type: unknown (no RecipeBoostAmount / UpgradeTier) -> write refused.";
     d["改完必须回游戏切一次场景（进/出熔接室）才会写进存档。"] = "Switch scene once in-game (enter/leave forge) to save.";
@@ -1049,6 +1069,11 @@ static class I18n {
     d["可改用 Tier 模式，或把它排除"] = "Use Tier mode, or exclude it";
     d["（显示值="] = " (value=";
     d["（Tier="] = " (Tier=";
+    d["（PCT="] = " (PCT=";
+    // ---- PCT 批量（2026-10-11）----
+    d[" 没有 PCT 定义（"] = " has no PCT definition (";
+    d["）—— 请把它排除后再批量"] = ") — exclude it to batch";
+    d["批量取消：PCT 上限不同——"] = "Batch rejected: PCT caps differ — ";
     d["  ★ 界面会立刻变；存进存档请切一次场景"] = "  UI updates at once; change scene to persist";
     d["正在刷新宝石列表，请等它结束（约几秒）再点「应用」"] =
       "Refreshing the gem list — wait a few seconds, then click Apply";

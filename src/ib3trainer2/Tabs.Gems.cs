@@ -28,10 +28,25 @@
 //   加法型（模板有 RecipeBoostAmount）：显示值 = 基数 + tier × boost，tier ∈ 0..255
 //   下标型（模板有 UpgradeTier[0..4]）：显示值 = 基数 × UpgradeTier[tier-1] × (1+pct)，tier ∈ 1..5
 //   下标型写 255 = 读 UpgradeTier[254] = 越界 → 垃圾值甚至崩溃，本页强制夹在 1..5。
+//
+// PCT（RandomAddPct）—— 2026-10-11 新增的第三个「修改项」，**只对下标型且模板写了
+//   MaxRandomAddPct>0 的宝石开放**（见 GemRec.CanEditPct）：
+//   · 公式里的 (1+pct) 就是它；加法型（暗火那 15 个）pct 恒 0、不参与数值 ⇒ 不开放。
+//   · 依据（docs/宝石研究）：README §六「背包火宝石 pct 0.8216→1.0 → 存档确认 400 ✓」是
+//     内存直写 pct、游戏接受并序列化的**已验收先例**；04 文档 §④ 的判别实验
+//     （DarkGem pct 0.62→显示 400、0.66→410）进一步证明游戏**直接读这个字段**算显示值。
+//     ⇒ 改 pct 与改 tier 不同，**不需要**任何"进过熔炉"之类的附加标记。
+//   · 上限 = 模板自己的 MaxRandomAddPct，**不是恒为 1**（实测分布 0.005/0.25/0.334/0.5/
+//     0.75/0.9/1.0 都有）。越界没有实测支持，所以按 cap 夹住、超了拒绝。
+//   · 38 个下标型模板**没写** MaxRandomAddPct（ItemDropGem_1 / ParryGem_1 / UberMagic_1 …），
+//     pct 能掷到多少无从得知 ⇒ 按本文件「说不清就不猜」的既定规矩，一并**不开放**。
+//   · 副作用（提示与日志里都说了）：融合判定 = ObjectTemplateName + 生成名 + RandomAddPct
+//     三重一致（docs/IB3_项目总参考.md），改完 pct 这颗就不再匹配原来的配方。
 // ============================================================================
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -123,6 +138,27 @@ class GemRec {
     return "按 ib3_gems.ini 里的信息算不出这颗宝石的上限";
   }
 
+  // ---- PCT（RandomAddPct）能否改 ----
+  // 判据 = **下标型**（显示值公式里才有 (1+pct)）**且模板写了 MaxRandomAddPct>0**（上限说得清）。
+  //   加法型：pct 恒 0、ValueAt 里压根没用它 → 改它没有任何意义，不开放。
+  //   38 个下标型模板没写 MaxRandomAddPct（pct 实测恒为 0）→ 上限说不清，**不猜、不开放**；
+  //   BossBoostGem 的 MaxRandomAddPct=-1.0（"没有 pct"）同样落在这一条。
+  //   与 TierMaxKnown / ValueMaxKnown 同一套规矩，自检里逐条断言（GemSelfTest 的 pct 用例表）。
+  public bool CanEditPct { get { return Kind == GemTierKind.Indexed && MaxPct > 0; } }
+
+  // PCT 的可填上限（= 模板的 MaxRandomAddPct）。调用前必须先过 CanEditPct。
+  public double PctMax { get { return MaxPct; } }
+
+  // 「PCT 为什么不能改」——和 MaxUnknownWhy 同规格：只说"不行"用户没法判断该怎么办。
+  public string PctUnknownWhy() {
+    if (Tpl == "(空槽)") return "这是空槽，本来就没有宝石";
+    if (Kind == GemTierKind.Additive)
+      return "模板 " + Tpl + " 是加法型（RecipeBoostAmount），显示值 = 基数 + tier×增量，根本不含 pct（pct 恒 0）";
+    if (Kind == GemTierKind.Unknown)
+      return "模板 " + Tpl + " 既没有 RecipeBoostAmount 也没有 UpgradeTier，本页不知道它的 tier 语义与上限";
+    return "模板 " + Tpl + " 没给 MaxRandomAddPct —— pct 能掷到多少无从得知（这类模板的 pct 恒为 0）";
+  }
+
   public long CurrentValue() { return ValueAt(Tier, Pct); }
 
   public long ValueAt(int tier, double pct) {
@@ -188,6 +224,18 @@ partial class MainForm {
   const int GEM_REC = 24;        // 记录步长
   const int GEM_MIN_RUN = 3;     // 连续几条才算一个数组
 
+  // ---------------- 「修改项」下拉的三个模式 ----------------
+  // ★ 加了 PCT 之后**不能再拿 SelectedIndex == 1 当"显示数值"**：那样会把索引 2 的 PCT
+  //   静默地当成「显示数值」处理（用的是 int 目标值，把 0.85 解析成 0 之类）。一律走 GemFieldMode。
+  const int GEMF_TIER = 0, GEMF_VALUE = 1, GEMF_PCT = 2;
+  int GemFieldMode { get { return cboGemField == null ? GEMF_TIER : cboGemField.SelectedIndex; } }
+
+  // pct 一律按**小数**显示与解析（0.8216），与列表 pct 列、ib3_gems.ini 的 MaxRandomAddPct 一致。
+  //   ⚠ 药水页（Tabs.Potions.cs 的 PctText）用的是百分数写法（"25%"）——两页不一样是**有意的**：
+  //     宝石页的列表列本来就是 0.8216 这种小数，填和它一样的格式最不容易错。
+  //     （输入侧仍兼容带 % 的写法，见 ApplyGemEdit。）
+  static string FmtPct(double p) { return p.ToString("0.####", CultureInfo.InvariantCulture); }
+
   // ================= 页签 =================
   TabPage BuildTabGems() {
     TabPage p = new TabPage("宝石·背包");
@@ -229,8 +277,9 @@ partial class MainForm {
     Theme.StyleCombo(cboGemField);
     cboGemField.Items.Add("Tier");
     cboGemField.Items.Add("显示数值");
+    cboGemField.Items.Add("PCT");        // 仅对「有 PCT 定义」的宝石可用，见 GemRec.CanEditPct
     cboGemField.SelectedIndex = 0;
-    // 「显示数值」与 Tier 两个模式下批量合法性不同（值算不算得出），切模式时重评一次
+    // 三个模式下批量合法性不同（值算不算得出 / cap 一不一致），切模式时重评一次
     cboGemField.SelectedIndexChanged += delegate { OnGemSel(); };
     g.Controls.Add(cboGemField);
 
@@ -241,27 +290,35 @@ partial class MainForm {
     btnGemMax = Theme.MkButton("填上限", 382, 29, 76, 26, delegate {
       GemRec r = SelGem();
       if (r == null) { ToastMgr.Show(I18n.T("先选中一颗宝石")); return; }
-      bool byValue = (cboGemField.SelectedIndex == 1);
-      // ★ 上限**说得清才填**（见 GemRec.TierMaxKnown / ValueMaxKnown）：
+      int mode = GemFieldMode;
+      bool byValue = (mode == GEMF_VALUE), byPct = (mode == GEMF_PCT);
+      // ★ 上限**说得清才填**（见 GemRec.TierMaxKnown / ValueMaxKnown / CanEditPct）：
       //   说不清的时候**不许拿 255（或任何数）顶替** —— 那会让人以为"这颗宝石最大就是 255"，
       //   而实际上本页根本不知道它的档位语义。改为明说"不清楚"，并建议手动填。
       //   不改动 txtGemTarget 原有内容：用户可能已经自己填了一个值，别替他清掉。
-      if (byValue ? !r.ValueMaxKnown : !r.TierMaxKnown) {
-        string why = r.MaxUnknownWhy(byValue);
-        ToastMgr.Warn(I18n.T("上限不清楚：") + why + I18n.T(" —— 请自己填一个目标") + (byValue ? I18n.T("数值") : " Tier"));
+      bool unknown = byPct ? !r.CanEditPct : (byValue ? !r.ValueMaxKnown : !r.TierMaxKnown);
+      if (unknown) {
+        string why = byPct ? r.PctUnknownWhy() : r.MaxUnknownWhy(byValue);
+        ToastMgr.Warn(I18n.T("上限不清楚：") + why + I18n.T(" —— 请自己填一个目标") +
+                      (byPct ? " PCT" : (byValue ? I18n.T("数值") : " Tier")));
         Log("填上限未填：模板 " + r.Tpl + " 的上限说不清（" + why + "）");
         return;
       }
-      // 到这里上限是确定的：加法型 tier 上限 = 255（字段硬上限）；下标型 = 档位表长（不是 255）
-      txtGemTarget.Text = byValue ? r.MaxValue().ToString() : r.TierMax.ToString();
+      // 到这里上限是确定的：加法型 tier 上限 = 255（字段硬上限）；下标型 = 档位表长（不是 255）；
+      // PCT = 模板自己的 MaxRandomAddPct（**不是 255，也不是恒为 1**）
+      txtGemTarget.Text = byPct ? FmtPct(r.PctMax)
+                        : (byValue ? r.MaxValue().ToString() : r.TierMax.ToString());
     });
     g.Controls.Add(btnGemMax);
 
     btnGemApply = Theme.MkButton("应用", 466, 29, 90, 26, delegate { GemWarnStaleList(); ApplyGemEdit(); });
     g.Controls.Add(btnGemApply);
 
-    lblGemInfo = Theme.MkHint("", 16, 66, 766);
-    lblGemInfo.Height = 82;
+    // 高度 82 → 94（上沿也上移 6）：下标型宝石的信息栏要多一行「pct 当前/上限」，
+    //   原有 5 行 + 批量那行本来就顶到 82 的边了（8.25pt ≈ 15px/行）。
+    //   上沿 66 → 60 是让出的空间来源：按钮行底边在 y≈55，留 5px 间隙。
+    lblGemInfo = Theme.MkHint("", 16, 60, 766);
+    lblGemInfo.Height = 94;
     lblGemInfo.ForeColor = Theme.Text;
     g.Controls.Add(lblGemInfo);
     p.Controls.Add(g);
@@ -1423,7 +1480,8 @@ partial class MainForm {
       it.SubItems.Add(v < 0 ? "?" : v.ToString());
       it.SubItems.Add("0x" + r.RecAddr.ToString("X"));
       it.SubItems.Add(r.Kind == GemTierKind.Unknown ? "—"
-        : (r.Kind == GemTierKind.Additive ? I18n.T("Tier 0-255 / 数值") : "Tier 1-" + r.Tiers.Count + I18n.T(" / 数值")));
+        : (r.Kind == GemTierKind.Additive ? I18n.T("Tier 0-255 / 数值")
+           : ("Tier 1-" + r.Tiers.Count + I18n.T(" / 数值") + (r.CanEditPct ? I18n.T(" / PCT") : ""))));
       it.Tag = r;
       lvGems.Items.Add(it);
     }
@@ -1487,6 +1545,17 @@ partial class MainForm {
     } else {
       sb.Append(I18n.T("类型：未知（无 RecipeBoostAmount 也无 UpgradeTier）→ 本页拒绝写入，避免写坏。")).AppendLine();
     }
+
+    // ---- pct（RandomAddPct）一行 ----
+    //   能改的（下标型 + 模板写了 MaxRandomAddPct）报「当前 / 可改到多少」——上限是**模板自己的**
+    //   那个数，不是恒为 1（实测 0.25/0.5/0.75/0.334/0.9/1.0 都有），不报用户只能靠猜。
+    //   不能改的**只在 PCT 模式下**才说原因（别的模式说这句是噪音），与「填上限」的措辞同规格。
+    if (r.CanEditPct)
+      sb.Append(I18n.T("pct 当前 ")).Append(FmtPct(r.Pct)).Append(I18n.T("，可改到 0 ~ ")).Append(FmtPct(r.PctMax))
+        .Append(I18n.T("（模板 MaxRandomAddPct）—— 把「修改项」选 PCT 即可改")).AppendLine();
+    else if (GemFieldMode == GEMF_PCT)
+      sb.Append("⚠ ").Append(I18n.T("PCT 模式不可用：")).Append(r.PctUnknownWhy()).AppendLine();
+
     sb.Append(I18n.T("改完必须回游戏切一次场景（进/出熔接室）才会写进存档。"));
 
     // ---- 批量选择状态（2026-10-08 新增）----
@@ -1496,8 +1565,7 @@ partial class MainForm {
     // 这里抢着改会把它的状态弄乱。真正的拦截在 ApplyGemEdit 里（拒绝并给出原因）。
     List<GemRec> sel = SelGems();
     if (sel.Count > 1) {
-      bool byValue = (cboGemField.SelectedIndex == 1);
-      string why = BatchRejectReason(sel, byValue);
+      string why = BatchRejectReason(sel, GemFieldMode);
       sb.AppendLine();
       if (why == null)
         sb.Append(I18n.T("已选 ")).Append(sel.Count)
@@ -1613,11 +1681,32 @@ partial class MainForm {
   // 单颗写入。返回 null = 成功；否则返回失败原因（中文，调用方决定怎么呈现）。
   // ★ 2026-10-08：原来这里就是 ApplyGemEdit 的全部方法体，逻辑一字未改，
   //   只是把"弹窗 + return"换成"return 原因串"，好让外层能循环、能把 N 颗的结果汇总。
-  string ApplyGemOne(GemRec r, bool byValue, long target, bool quiet) {
+  // ★ 2026-10-11：多了 mode 参数（GEMF_TIER / GEMF_VALUE / GEMF_PCT）与 pctTarget。
+  //   pct 只有 PCT 模式才用得上；Tier / 显示数值 两模式下 pctTarget 恒 0、被忽略。
+  string ApplyGemOne(GemRec r, int mode, long target, double pctTarget, bool quiet) {
     if (r.Kind == GemTierKind.Unknown) return I18n.T("该宝石类型未知，拒绝写入");
 
     int newTier; double newPct;
-    if (byValue) {
+    if (mode == GEMF_PCT) {
+      // ★ 只对「下标型 + 模板写了 MaxRandomAddPct>0」的宝石开放（GemRec.CanEditPct）。
+      //   越界**没有实测支持**（docs 里那次写的是 1.0，正好等于 FireGem 自己的 cap），
+      //   所以按模板 cap 夹住、超了拒绝 —— 不拿没验证过的值去赌游戏行为。
+      if (!r.CanEditPct)
+        return I18n.T("这颗宝石没有 PCT 定义（") + r.PctUnknownWhy() +
+               I18n.T("）—— 请把「修改项」改成 Tier 或显示数值");
+      if (pctTarget < -1e-9)
+        return I18n.T("PCT 不能为负（可填 0 ~ ") + FmtPct(r.PctMax) + "）";
+      if (pctTarget > r.PctMax + 1e-9)
+        return I18n.T("PCT 上限是 ") + FmtPct(r.PctMax) + I18n.T("（模板 ") + r.Tpl +
+               I18n.T(" 的 MaxRandomAddPct）—— 超出无实测支持，已拒绝");
+      newTier = r.Tier; newPct = pctTarget;
+      // 值本来就是目标值 → 下面那套"写入 + 回读全过"会照样报成功，但其实什么都没发生。
+      // 与其报一个空洞的成功，不如直说（批量时也算这一颗完成，不计入失败）。
+      if (Math.Abs(newPct - r.Pct) < 1e-6) {
+        if (!quiet) ToastMgr.Show(I18n.T("PCT 本来就是 ") + FmtPct(r.Pct) + I18n.T("，无需改动"));
+        return null;
+      }
+    } else if (mode == GEMF_VALUE) {
       // ★ 显示值都算不出来的宝石（基数查不到 / 档位表是小数值），"显示数值"这条路根本无从谈起。
       //   旧版会一路走到 Solve 再报「目标 N 无法达成（受基数/增量/档位/pct 上限约束）」——
       //   把"本页算不出这颗的值"说成了"你选的数不行"，用户只会反复试别的数。改为如实说明，
@@ -1698,17 +1787,30 @@ partial class MainForm {
     // ★ 写后回读校验：把「实际落地的字节」报出来，别再出现"以为写了 6、实际写了别的"
     var rb = new byte[1];
     int verified = 0; var seen = new StringBuilder();
+    // pct 要**单独**校验：PCT 模式下 tier 根本没变，只看 tier 的回读必然"全过"，等于没验。
+    //   只对"确实要改"的那些记录计数（Tier / 显示数值 模式下下标型的 pct 一般没动）。
+    var rbp = new byte[4];
+    int pctWant = 0, pctVerified = 0; var seenP = new StringBuilder();
     foreach (GemRec c in copies) {
       string e2;
       if (MemIO.ReadBytes(h, c.TierAddr, rb, out e2)) {
         if (rb[0] == (byte)newTier) verified++;
         if (seen.Length < 200) seen.Append(" 0x").Append(c.TierAddr.ToString("X")).Append("→").Append(rb[0]);
       }
+      if (r.Kind == GemTierKind.Indexed && Math.Abs(newPct - c.Pct) > 1e-6) {
+        pctWant++;
+        if (MemIO.ReadBytes(h, c.PctAddr, rbp, out e2)) {
+          float got = BitConverter.ToSingle(rbp, 0);
+          if (Math.Abs(got - newPct) < 1e-6) pctVerified++;
+          if (seenP.Length < 160) seenP.Append(" 0x").Append(c.PctAddr.ToString("X")).Append("→").Append(FmtPct(got));
+        }
+      }
     }
-    Log("回读校验 " + verified + "/" + copies.Count + " 条落地，实际字节:" + seen);
+    Log("回读校验 " + verified + "/" + copies.Count + " 条落地，实际字节:" + seen +
+        (pctWant > 0 ? ("；pct 回读 " + pctVerified + "/" + pctWant + "：" + seenP) : ""));
 
     long preview = r.ValueAt(newTier, newPct);
-    if (okTier == copies.Count && verified == copies.Count) {
+    if (okTier == copies.Count && verified == copies.Count && pctVerified == pctWant) {
       // ⚠ 键里**必须**带实例标识（记录地址），不能只按模板名。
       //   旧写法 `gem.<模板>.tier` 每个模板只存**一个**地址，而背包里同模板可以有多颗
       //   （未融合的加法型宝石尤其常见，实测就有 3 颗 Tier0 的 UberAttackGem）。
@@ -1718,18 +1820,30 @@ partial class MainForm {
       //   加上地址后它才是一份不会误导人的记录。
       BookPut("gem." + r.Tpl + "." + r.RecAddr.ToString("X") + ".tier",
               r.Tpl + " Tier", r.TierAddr, ScanType.I8, newTier.ToString(), "gemscan");
+      if (okPct > 0)      // 同上：带记录地址，避免同模板多颗塌缩成一个键
+        BookPut("gem." + r.Tpl + "." + r.RecAddr.ToString("X") + ".pct",
+                r.Tpl + " PCT", r.PctAddr, ScanType.F32, FmtPct(newPct), "gemscan");
       // 批量时由外层汇总，这里不弹（Toast 最多叠 3 个，逐颗弹会把汇总淹掉）
-      if (!quiet)
-        ToastMgr.Show(I18n.T("已改 ") + r.Tpl + " → Tier " + newTier +
+      if (!quiet) {
+        string what = (mode == GEMF_PCT) ? (" → PCT " + FmtPct(newPct)) : (" → Tier " + newTier);
+        ToastMgr.Show(I18n.T("已改 ") + r.Tpl + what +
                     (preview >= 0 ? (I18n.T("（显示值 ") + preview + I18n.T("）")) : "") +
                     I18n.T("，写 ") + okTier + I18n.T(" 份拷贝") + (okCook > 0 ? (I18n.T(" + 融合标记×") + okCook) : "") +
-                    (okPct > 0 ? (" + pct×" + okPct) : "") + I18n.T("  ★ 界面会立刻变；存进存档请切一次场景"));
+                    (okPct > 0 && mode != GEMF_PCT ? (" + pct×" + okPct) : "") + I18n.T("  ★ 界面会立刻变；存进存档请切一次场景"));
+      }
       // ★ 实测教训（2026-10-07）：改内存后**必须立刻在游戏里切一次场景**才会写进 Cloud 真档。
       //   中间若先去游戏里打开宝石界面，该数组会被卸载重载，这次改动就白写了
       //   （训练器那次就是这么丢的：日志报"回读校验 2/2 落地"、游戏里毫无变化）。
-      Log("宝石写入: " + r.Tpl + " 0x" + r.TierAddr.ToString("X") + " Tier " + r.Tier + "→" + newTier +
+      string whatLog = (mode == GEMF_PCT)
+        ? ("PCT " + FmtPct(r.Pct) + "→" + FmtPct(newPct) + "（Tier 不动 = " + newTier + "）")
+        : ("Tier " + r.Tier + "→" + newTier);
+      Log("宝石写入: " + r.Tpl + " 0x" + r.TierAddr.ToString("X") + " " + whatLog +
           (okCook > 0 ? (" + CookedGemVar→50×" + okCook + "（加法型必须有它才被游戏承认）") : "") +
-          (okPct > 0 ? (" pct→" + newPct.ToString("0.####")) : "") + " 拷贝 " + okTier + "/" + copies.Count +
+          (okPct > 0 && mode != GEMF_PCT ? (" pct→" + FmtPct(newPct)) : "") + " 拷贝 " + okTier + "/" + copies.Count +
+          (mode == GEMF_PCT
+            ? "｜⚠ 融合判定 = ObjectTemplateName + 生成名 + RandomAddPct 三重一致（docs/IB3_项目总参考.md）" +
+              "—— 改完 pct，这颗宝石**不再匹配原来的融合配方**（反过来也正是「造 400 素材」的路子）"
+            : "") +
           "｜★ 内存已改、游戏界面会**立刻**反映（该数组是 UI 直接读的那份）。" +
           "要**存进存档**有两条路：① 切一次场景立即落盘；② 等游戏约 50s 的自动存档。" +
           "两者都必须满足：中途**别打开宝石界面** —— 那会让该数组卸载重载，未落盘的改动被冲掉" +
@@ -1755,9 +1869,14 @@ partial class MainForm {
       //   现在写入已同步进 gemRecs，重画即可，不需要重新扫内存。
       return null;                       // 成功
     }
-    // 写不完整：批量模式下不弹单条提示（外层汇总），但日志照留
-    Log("宝石写入不完整: " + r.Tpl + " " + okTier + "/" + copies.Count + " — " + lastErr);
-    return I18n.T("写入不完整（") + okTier + "/" + copies.Count + I18n.T("）：") + lastErr;
+    // 写不完整：批量模式下不弹单条提示（外层汇总），但日志照留。
+    //   ★ 报数必须按**模式**报：PCT 模式下 tier 是原样写回（必然"成功"），只报 tier 会得到
+    //     "写入不完整（N/N）"这种自相矛盾的话，真正的失败点（pct）反而看不见。
+    string part = (mode == GEMF_PCT)
+      ? ("tier " + okTier + "/" + copies.Count + " + pct " + okPct + "/" + pctWant)
+      : (okTier + "/" + copies.Count);
+    Log("宝石写入不完整: " + r.Tpl + " " + part + " — " + lastErr);
+    return I18n.T("写入不完整（") + part + I18n.T("）：") + lastErr;
   }
 
   // ==================== 批量应用（2026-10-08 新增）====================
@@ -1775,18 +1894,36 @@ partial class MainForm {
 
   // 批量是否被允许。返回 null = 允许；否则返回**给用户看的拒绝理由**。
   //
-  // 规则由作者定（2026-10-08）：
+  // 规则由作者定（2026-10-08 / 2026-10-11 补 PCT）：
   //   ① 算不出目标值的**不许批量选** —— 仅在「显示数值」模式下有意义
   //      （Tier 模式改的是档位号，值与算不算得出无关，所以那种模式不因此拒绝）
   //   ② Tier 上限不同的**不许批量选** —— 上限不同意味着模板类型/档位表不同，
   //      同一个目标值对它们不是一回事，硬批会写出越界值
+  //   ③ PCT 模式：**每颗都要有 PCT 定义**（否则那颗根本改不了），且 **PCT 上限必须一致**
+  //      —— 同一个目标 pct 对不同 cap 的模板不是一回事（会给 cap 小的那颗写出越界值）。
+  //      PCT 模式**不动 tier**，所以 ② 那条对它不适用（否则会误拒 cap 相同、档位表不同的两颗）。
   // 另加一条固有前提：未知类型本就拒绝写入，故整批一并拒绝。
-  string BatchRejectReason(List<GemRec> sel, bool byValue) {
+  string BatchRejectReason(List<GemRec> sel, int mode) {
     if (sel == null || sel.Count <= 1) return null;
 
     foreach (GemRec g in sel) {
       if (g.Kind == GemTierKind.Unknown)
         return I18n.T("批量取消：") + g.Tpl + I18n.T(" 是未知类型（不可修改）—— 请把它排除后再批量");
+    }
+    // ③ PCT 模式自己的两条
+    if (mode == GEMF_PCT) {
+      foreach (GemRec g in sel) {
+        if (!g.CanEditPct)
+          return I18n.T("批量取消：") + g.Tpl + I18n.T(" 没有 PCT 定义（") + g.PctUnknownWhy()
+               + I18n.T("）—— 请把它排除后再批量");
+      }
+      GemRec p0 = sel[0];
+      foreach (GemRec g in sel) {
+        if (Math.Abs(g.PctMax - p0.PctMax) > 1e-9)
+          return I18n.T("批量取消：PCT 上限不同——") + p0.Tpl + "（" + FmtPct(p0.PctMax) + I18n.T("）与 ")
+               + g.Tpl + "（" + FmtPct(g.PctMax) + I18n.T("）不能一起批改，请分开选");
+      }
+      return null;
     }
     // ② Tier 上限（含下限）必须一致
     GemRec a = sel[0];
@@ -1796,7 +1933,7 @@ partial class MainForm {
              + g.Tpl + "（" + g.TierMin + "~" + g.TierMax + I18n.T("）不能一起批改，请分开选");
     }
     // ① 值算不出来
-    if (byValue) {
+    if (mode == GEMF_VALUE) {
       foreach (GemRec g in sel) {
         if (!g.ValueComputable)
           return I18n.T("批量取消：") + g.Tpl + I18n.T(" 的显示值算不出来——「显示数值」模式下不能批量。")
@@ -1820,15 +1957,28 @@ partial class MainForm {
     if (sel.Count == 0) { ToastMgr.Show(I18n.T("先在列表选中一颗宝石")); return; }
     if (!RequireH()) return;
 
-    bool byValue = (cboGemField.SelectedIndex == 1);
-    long target;
-    if (!long.TryParse(txtGemTarget.Text.Trim(), out target)) { ToastMgr.Warn(I18n.T("目标值不是整数")); return; }
+    int mode = GemFieldMode;
+    long target = 0; double pctTarget = 0;
+    string raw = txtGemTarget.Text.Trim();
+    if (mode == GEMF_PCT) {
+      // 输入格式：**不带 % 的一律按 0~1 的小数**（与列表 pct 列、ini 的 MaxRandomAddPct 一致，
+      //   所以"填 1"就是满 roll 100%）。另兼容带 % 的写法（"85%"），与药水页的输入口径对齐 ——
+      //   带 % 时**无歧义**，所以这里可以收，而"只有数字"时不猜（"1" 就是 1.0，不是 1%）。
+      bool pctSign = raw.EndsWith("%");
+      string num = pctSign ? raw.Substring(0, raw.Length - 1).Trim() : raw;
+      if (!double.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out pctTarget)) {
+        ToastMgr.Warn(I18n.T("PCT 请输入数字（0~1 的小数，如 0.85；也可写成 85%）")); return;
+      }
+      if (pctSign) pctTarget /= 100.0;
+    } else if (!long.TryParse(raw, out target)) {
+      ToastMgr.Warn(I18n.T("目标值不是整数")); return;
+    }
 
-    string why = BatchRejectReason(sel, byValue);
+    string why = BatchRejectReason(sel, mode);
     if (why != null) { ToastMgr.Warn(why); Log(why); return; }
 
     if (sel.Count == 1) {                       // 单颗：保持原有的详细提示
-      string e1 = ApplyGemOne(sel[0], byValue, target, false);
+      string e1 = ApplyGemOne(sel[0], mode, target, pctTarget, false);
       if (e1 != null) { ToastMgr.Warn(e1); Log("宝石写入失败: " + sel[0].Tpl + " — " + e1); }
       else { ShowArr(); RestoreGemSelection(sel); }   // 同步重画 + 复原选中（不重新扫内存）
       return;
@@ -1838,7 +1988,7 @@ partial class MainForm {
     int ok = 0;
     var fails = new List<string>();
     foreach (GemRec g in sel) {
-      string e = ApplyGemOne(g, byValue, target, true);
+      string e = ApplyGemOne(g, mode, target, pctTarget, true);
       if (e == null) ok++;
       else if (fails.Count < 4) fails.Add(g.Tpl + " — " + e);
     }
@@ -1846,10 +1996,11 @@ partial class MainForm {
     // 弹"读取背包"浮窗、还清掉选中），而写入已同步进 gemRecs，重画就够。
     if (ok > 0) { ShowArr(); RestoreGemSelection(sel); }
     string head = I18n.T("批量完成：成功 ") + ok + " / " + sel.Count + " 颗";
+    string tgt = (mode == GEMF_PCT) ? (I18n.T("（PCT=") + FmtPct(pctTarget) + "）")
+               : (mode == GEMF_VALUE ? (I18n.T("（显示值=") + target + "）") : (I18n.T("（Tier=") + target + "）"));
     if (fails.Count == 0) {
-      ToastMgr.Show(head + (byValue ? (I18n.T("（显示值=") + target + "）") : (I18n.T("（Tier=") + target + "）"))
-                     + I18n.T("  ★ 界面会立刻变；存进存档请切一次场景"));
-      Log("宝石批量写入: " + sel.Count + " 颗全部成功，目标=" + (byValue ? ("显示值 " + target) : ("Tier " + target)));
+      ToastMgr.Show(head + tgt + I18n.T("  ★ 界面会立刻变；存进存档请切一次场景"));
+      Log("宝石批量写入: " + sel.Count + " 颗全部成功，目标=" + tgt);
     } else {
       string detail = string.Join(I18n.T("；"), fails.ToArray());
       ToastMgr.Warn(head + I18n.T("。失败：") + detail);

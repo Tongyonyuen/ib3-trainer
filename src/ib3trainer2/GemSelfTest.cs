@@ -52,6 +52,7 @@ static class GemSelfTest {
     T("identity.zip", TestIdentityZip);
     T("additive.all", TestAdditive);
     T("limits.known", TestLimits);
+    T("pct.limits", TestPctLimits);
     Console.WriteLine("RESULT gemtest = " + passed + "/" + (passed + failed) + (failed == 0 ? " PASS" : " FAIL"));
     return failed == 0 ? 0 : 1;
   }
@@ -524,6 +525,88 @@ static class GemSelfTest {
       if (r.ValueMaxKnown) bad.Add(t + " 值上限竟然算得出（基数取不到，不该算得出）");
     }
     Console.WriteLine("       小数档位模板 " + frac14.Length + " 个，其中 tier 可改 " + ok14 + " 个");
+
+    if (bad.Count > 0) return string.Join("；", bad.ToArray());
+    return null;
+  }
+
+  // ---------------- ⑪ 「修改项 = PCT」的可改性判据（2026-10-11 新增） ----------------
+  // 判据落在 GemRec.CanEditPct：**下标型 + 模板写了 MaxRandomAddPct>0** 才开放。
+  // 为什么必须逐条锁死：这是"仅对有 PCT 定义的宝石开放"这句话的唯一落点，而它同时挡掉两类
+  //   **不该**被放开的模板 —— ① 加法型（pct 恒 0、ValueAt 里压根没用到它）
+  //   ② 38 个没写 MaxRandomAddPct 的下标型（pct 上限无从得知 ⇒ 说不清就不开放）。
+  //   任何一条松掉，用户就会对着一个改不出效果的输入框输入。
+  class PctCase {
+    public string Tpl; public bool Can; public double Max;
+    public PctCase(string t, bool c, double m) { Tpl = t; Can = c; Max = m; }
+  }
+
+  static string TestPctLimits() {
+    var rk = typeof(MainForm).GetMethod("ResolveKind", PRIV);
+    if (rk == null) return "找不到 ResolveKind";
+
+    var cases = new List<PctCase>();
+    // 可改：**cap 各不相同** —— 用例表必须覆盖 cap≠1.0，否则"按模板 cap 夹住"这条等于没测
+    cases.Add(new PctCase("FireGem",              true, 1.0));    // docs/宝石研究 README §六 的实测先例就是它（0.8216→1.0 → 存档确认 400）
+    cases.Add(new PctCase("AttackGem",            true, 1.0));
+    cases.Add(new PctCase("AttackGemIn",          true, 0.5));
+    cases.Add(new PctCase("ShieldGem",            true, 0.5));
+    cases.Add(new PctCase("HealthGem",            true, 0.25));
+    cases.Add(new PctCase("BreakBossHitWindow_1", true, 0.005));
+    // ★ 2026-10-11 游戏内实测：8 颗 `BonusComboGem_5`（原本 pct 各不相同）批量改成 1 → 背包立即生效。
+    //   它同时是「档位表写成小数」那 14 个模板之一（UpgradeTier[0]=0.05 ⇒ 显示值算不出、"?"），
+    //   但仍**可改 pct** —— 这条用例锁住的正是判据不是"值算得出"而是"模板给了 MaxRandomAddPct"。
+    cases.Add(new PctCase("BonusComboGem_5",      true, 1.0));
+    // 不可改：加法型（pct 恒 0、不参与数值）
+    cases.Add(new PctCase("UberAttackGem",              false, 0));
+    cases.Add(new PctCase("UberElementalAttackGem_100", false, 0));
+    cases.Add(new PctCase("UberBossBoostGem",           false, 0));
+    // 不可改：下标型，但模板没给 MaxRandomAddPct（这类模板的 pct 实测恒为 0、上限无从得知）
+    cases.Add(new PctCase("ItemDropGem_1",        false, 0));
+    cases.Add(new PctCase("ParryGem_1",           false, 0));
+    cases.Add(new PctCase("UberMagic_1",          false, 0));
+    cases.Add(new PctCase("GlobalScaleGoldGem_1", false, 0));
+    // 不可改：MaxRandomAddPct=-1.0（"没有 pct"）、未知类型、空槽
+    cases.Add(new PctCase("BossBoostGem",           false, 0));
+    cases.Add(new PctCase("UberElementalAttackGem", false, 0));
+    cases.Add(new PctCase("UberGoldGem",            false, 0));
+    cases.Add(new PctCase("(空槽)",                  false, 0));
+
+    bool coverNonOne = false;
+    foreach (PctCase c in cases) if (c.Can && Math.Abs(c.Max - 1.0) > 1e-9) coverNonOne = true;
+    if (!coverNonOne) return "用例表没覆盖「cap 不是 1.0」的情形";
+
+    var bad = new List<string>();
+    foreach (PctCase c in cases) {
+      var r = new GemRec();
+      r.Tpl = c.Tpl;
+      rk.Invoke(F, new object[] { r });
+      Console.WriteLine("       " + c.Tpl.PadRight(26) + (r.CanEditPct ? "可改 pct" : "不可改  ") +
+                        (r.CanEditPct ? ("  上限=" + r.PctMax.ToString("0.####")) : ""));
+      if (r.CanEditPct != c.Can) bad.Add(c.Tpl + " CanEditPct=" + r.CanEditPct + "（期望 " + c.Can + "）");
+      if (c.Can && Math.Abs(r.PctMax - c.Max) > 1e-9)
+        bad.Add(c.Tpl + " PctMax=" + r.PctMax + "（期望 " + c.Max + "）");
+      // 不可改的必须**说得出原因** —— 界面上要把它念给用户听（PCT 模式下信息栏 + 应用时拒绝）
+      if (!r.CanEditPct && r.PctUnknownWhy().Length == 0) bad.Add(c.Tpl + " 不可改却没给出原因");
+      // 加法型**绝不能**开放：它的显示值 = 基数 + tier×增量，公式里压根没有 pct 这一项
+      if (r.Kind == GemTierKind.Additive && r.CanEditPct) bad.Add(c.Tpl + " 是加法型却报告可改 pct");
+    }
+
+    // 全库不变量：开放出来的模板，cap 必须落在 (0, 1.0]。
+    //   "pct 上限永远不该超过 100%"不是算出来的，是 ib3_gems.ini 里 MaxRandomAddPct 的实测分布
+    //   如此（最大 1.0）。哪天被破坏，说明 ini 换了或解析错了 —— 宁可自检当场报警。
+    int openN = 0; string firstOver = null;
+    foreach (GemDef gd in GemDb.All) {
+      var r = new GemRec();
+      r.Tpl = gd.Tpl;
+      rk.Invoke(F, new object[] { r });
+      if (!r.CanEditPct) continue;
+      openN++;
+      if (firstOver == null && (r.PctMax <= 0 || r.PctMax > 1.0 + 1e-9)) firstOver = gd.Tpl + "(" + r.PctMax + ")";
+    }
+    Console.WriteLine("       全库 " + GemDb.Count + " 个模板里，可改 pct 的 " + openN + " 个");
+    if (firstOver != null) bad.Add("有模板的 pct 上限不在 (0,1.0]：" + firstOver);
+    if (openN == 0) bad.Add("全库没有一个模板可改 pct —— 判据或 ini 读取必然错了");
 
     if (bad.Count > 0) return string.Join("；", bad.ToArray());
     return null;
